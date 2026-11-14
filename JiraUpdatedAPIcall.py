@@ -245,6 +245,10 @@ def get_timetracking_data_by_person_date_project_and_source(issues_list):
 
             author_name = worklog.get("author", {}).get("emailAddress", "Unknown")
             started_date = worklog.get("started", "").split("T")[0]
+            # When the worklog entry was typed into Jira (local wall-clock time, no
+            # timezone), as opposed to "started" = the day the work was done.
+            created_raw = worklog.get("created")
+            created_at = pd.Timestamp(created_raw).tz_localize(None).floor("s") if created_raw else None
             time_spent_seconds = worklog.get("timeSpentSeconds", 0)
             time_spent_minutes = time_spent_seconds / 60
             time_spent_hours = time_spent_minutes / 60
@@ -266,7 +270,8 @@ def get_timetracking_data_by_person_date_project_and_source(issues_list):
                 "issue_key": issue_key,
                 "hours": time_spent_hours,
                 "source_url": source_url,
-                "billable_type": billable_type
+                "billable_type": billable_type,
+                "created_at": created_at
             }
 
             timetracking_data[author_name][started_date][project_source_key] += time_spent_hours
@@ -360,6 +365,7 @@ timetracking_dtype_mapping = {
     "issue_key": NVARCHAR(1000),
     "billable_type": NVARCHAR(1000),
     "hours": FLOAT,
+    "created_at": DATETIME2,
     "load_time": DATETIME2
 }
 
