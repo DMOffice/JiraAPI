@@ -1,6 +1,7 @@
 """
 Starts a refresh of the Worklog Jira semantic model in the Power BI service,
-waits for it to finish and emails the result.
+waits for it to finish and emails the result when it did not succeed
+(MAIL_ON_SUCCESS = True also emails successful refreshes).
 
 Called at the end of JiraUpdatedAPIcall.py, after both SQL tables were written,
 so the report picks up the new data straight away.
@@ -43,6 +44,8 @@ LOG_FILE = Path(__file__).with_name("powerbi_refresh.log")
 MAIL_ENV_FILE = Path(r"D:\DataMastersPBI\automation\maintenance_email\.env")
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
+# False = email only when the refresh fails, is not started or does not finish.
+MAIL_ON_SUCCESS = False
 
 POLL_SECONDS = 15
 MAX_WAIT_SECONDS = 20 * 60
@@ -156,6 +159,8 @@ def report(entry):
         lines.append(f"Error: {entry['serviceExceptionJson']}")
 
     log.info("%s refresh finished with status %s.", MODEL_NAME, status)
+    if status == "Completed" and not MAIL_ON_SUCCESS:
+        return True
     send_result_email(status, "\n".join(lines))
     return status == "Completed"
 
