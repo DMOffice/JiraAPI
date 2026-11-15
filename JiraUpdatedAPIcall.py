@@ -8,6 +8,8 @@ from dotenv import load_dotenv
 from sqlalchemy import Text
 from sqlalchemy.dialects.mssql import DATETIME2, FLOAT, NVARCHAR
 
+from powerbi_refresh import trigger_worklog_jira_refresh
+
 load_dotenv()
 
 
@@ -419,3 +421,8 @@ issues_data.to_sql(
     index=False,
     dtype=issues_dtype_mapping
 )
+
+
+# Both tables are loaded (any error above stops the script before this line),
+# so refresh the Worklog Jira semantic model in the Power BI service.
+trigger_worklog_jira_refresh()
