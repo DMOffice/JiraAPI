@@ -1,3 +1,4 @@
 .env
 *.sh
 *.log
+etl_alert_state.json

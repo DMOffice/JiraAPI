@@ -1,14 +1,19 @@
+import json
 import os
+import sys
 import urllib.parse
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
+import requests
 import sqlalchemy as sa
 from atlassian import Jira
 from dotenv import load_dotenv
 from sqlalchemy import Text
 from sqlalchemy.dialects.mssql import DATETIME2, FLOAT, NVARCHAR
 
-from powerbi_refresh import trigger_worklog_jira_refresh
+from powerbi_refresh import log, send_email, trigger_worklog_jira_refresh
 
 load_dotenv()
 
@@ -18,6 +23,77 @@ JIRA_INSTANCES = {
     "username": os.environ.get("JIRA_USER"),
     "api_token": os.getenv("JIRA_API_TOKEN")
 }
+
+ENV_FILE = Path(__file__).with_name(".env")
+# Remembers the last alert email, so a failure that lasts sends one email a day, not one per run.
+ALERT_STATE_FILE = Path(__file__).with_name("etl_alert_state.json")
+ALERT_REPEAT = timedelta(hours=24)
+TOKEN_HELP = (
+    "Most likely the API token has expired (Atlassian tokens last at most a year) or was revoked.\n"
+    "Fix: the account owner creates a new classic API token at\n"
+    "https://id.atlassian.com/manage-profile/security/api-tokens\n"
+    "(\"Create API token\", not \"Create API token with scopes\") and puts it in\n"
+    f"{ENV_FILE} as JIRA_API_TOKEN (and JIRA_USER, if the account changes).\n"
+)
+
+
+def fail_etl(problem, details):
+    """
+    Stops the run with exit code 1 before anything is written to SQL, and emails
+    the problem: at once the first time, then at most once a day while it lasts.
+    Everything is also written to powerbi_refresh.log.
+    """
+    log.error("Jira ETL stopped: %s. %s", problem, details.replace("\n", " "))
+    now = datetime.now()
+    try:
+        state = json.loads(ALERT_STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        state = {}
+    last_sent = state.get("sent_at")
+    if (state.get("problem") == problem and last_sent
+            and now - datetime.fromisoformat(last_sent) < ALERT_REPEAT):
+        log.info("Alert email for '%s' was already sent at %s; not repeated yet.", problem, last_sent)
+    else:
+        body = (
+            f"The Jira ETL on DATAMASTERSRACK stopped at {now:%d.%m.%Y %H:%M}: {problem}.\n\n"
+            f"{details}\n\n"
+            "Nothing was loaded: SQL and the Worklog Jira / Amplify reports keep the data "
+            "from the last successful load. The task (pull_jira_worklog, every 2 hours "
+            "07:50-19:50) tries again on its next run. While the problem lasts, this email "
+            "is repeated once a day.\n"
+        )
+        if send_email(f"Jira ETL failed: {problem}", body):
+            ALERT_STATE_FILE.write_text(
+                json.dumps({"problem": problem, "sent_at": now.isoformat(timespec="seconds")}),
+                encoding="utf-8",
+            )
+    sys.exit(1)
+
+
+def check_jira_login(instance_config):
+    """Stops the run (fail_etl) unless Jira accepts the account and token in .env."""
+    url = (instance_config["url"] or "").rstrip("/")
+    user = instance_config["username"]
+    token = instance_config["api_token"]
+    if not (url and user and token):
+        fail_etl("Jira settings missing", f"JIRA_URL, JIRA_USER or JIRA_API_TOKEN is empty in {ENV_FILE}.")
+    try:
+        resp = requests.get(f"{url}/rest/api/3/myself", auth=(user, token), timeout=60)
+    except requests.RequestException as exc:
+        fail_etl("Jira not reachable", f"Site: {url}\nError: {exc}")
+    if resp.status_code in (401, 403):
+        fail_etl(
+            "Jira login rejected",
+            f"Site: {url}\nAccount: {user}\nJira answered: {resp.status_code} {resp.reason}\n\n{TOKEN_HELP}",
+        )
+    if resp.status_code != 200:
+        fail_etl(
+            "Jira login check failed",
+            f"Site: {url}\nAccount: {user}\nJira answered: {resp.status_code} {resp.reason}\n{resp.text[:300]}",
+        )
+    log.info("Jira login OK as %s.", resp.json().get("displayName") or user)
+    if ALERT_STATE_FILE.exists():
+        ALERT_STATE_FILE.unlink()   # problem solved: the next failure alerts at once again
 
 
 def normalize_custom_field(value):
@@ -157,8 +233,7 @@ def fetch_issues_for_instance(instance_config):
             cloud=True
         )
     except Exception as e:
-        print(f"Error connecting to {jira_url}: {e}")
-        return []
+        fail_etl("Jira connection failed", f"Site: {jira_url}\nError: {e}")
 
     all_instance_issues = []
 
@@ -166,8 +241,15 @@ def fetch_issues_for_instance(instance_config):
         projects = jira.get_all_projects()
         print(f"Found {len(projects)} projects.")
     except Exception as e:
-        print(f"Error fetching projects: {e}")
-        return []
+        fail_etl("Jira projects could not be read", f"Site: {jira_url}\nAccount: {jira_username}\nError: {e}")
+    if not projects:
+        # A rejected login also looks like this (Jira treats the call as anonymous).
+        fail_etl(
+            "Jira returned no projects",
+            f"Site: {jira_url}\nAccount: {jira_username}\n\n"
+            "The account sees no projects: it has lost its project access or Jira license, "
+            "or the login is no longer accepted.\n\n" + TOKEN_HELP,
+        )
 
     for project in projects:
         project_key = project["key"]
@@ -333,6 +415,7 @@ def get_issue_data(issues_list):
 
 load_time = pd.Timestamp.now().floor("s")
 
+check_jira_login(JIRA_INSTANCES)   # emails and stops the run when Jira rejects the login
 issues_from_instance = fetch_issues_for_instance(JIRA_INSTANCES)
 
 df_timetracking = get_timetracking_data_by_person_date_project_and_source(issues_from_instance)

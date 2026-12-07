@@ -109,33 +109,49 @@ def load_mail_settings():
     return values
 
 
-def send_result_email(outcome, details):
-    """outcome: short word for the subject (Completed, Failed, ...)."""
-    try:
-        settings = load_mail_settings()
-        sender = settings.get("SMTP_USER")
-        password = settings.get("SMTP_PASSWORD")
-        if not (sender and password):
-            log.warning("No email sent: SMTP_USER / SMTP_PASSWORD missing in %s", MAIL_ENV_FILE)
-            return
-        recipients = [a.strip() for a in settings.get("REFRESH_MAIL_TO", sender).split(",") if a.strip()]
+def build_email(subject, body):
+    """Returns (message, sender, password) for the Gmail account in MAIL_ENV_FILE, or Nones."""
+    settings = load_mail_settings()
+    sender = settings.get("SMTP_USER")
+    password = settings.get("SMTP_PASSWORD")
+    if not (sender and password):
+        log.warning("No email sent: SMTP_USER / SMTP_PASSWORD missing in %s", MAIL_ENV_FILE)
+        return None, None, None
+    recipients = [a.strip() for a in settings.get("REFRESH_MAIL_TO", sender).split(",") if a.strip()]
 
-        msg = EmailMessage()
-        msg["From"] = f"{settings.get('SMTP_FROM_NAME', 'Data Masters')} <{sender}>"
-        msg["To"] = ", ".join(recipients)
-        msg["Subject"] = f"{MODEL_NAME} refresh: {outcome}"
-        msg.set_content(
-            f"Semantic model: {MODEL_NAME}\n"
-            f"Result: {outcome}\n"
-            f"{details}\n\n"
-            "Started automatically after the data load on DATAMASTERSRACK finished.\n"
-        )
+    msg = EmailMessage()
+    msg["From"] = f"{settings.get('SMTP_FROM_NAME', 'Data Masters')} <{sender}>"
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = subject
+    msg.set_content(body)
+    return msg, sender, password
+
+
+def send_email(subject, body):
+    """Sends a plain-text email to REFRESH_MAIL_TO (or SMTP_USER). Never raises; True when sent."""
+    try:
+        msg, sender, password = build_email(subject, body)
+        if msg is None:
+            return False
         with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=60) as smtp:
             smtp.login(sender, password)
             smtp.send_message(msg)
-        log.info("Email '%s' sent to %s.", msg["Subject"], msg["To"])
+        log.info("Email '%s' sent to %s.", subject, msg["To"])
+        return True
     except Exception as exc:
         log.error("Email was not sent: %s", exc)
+        return False
+
+
+def send_result_email(outcome, details):
+    """outcome: short word for the subject (Completed, Failed, ...)."""
+    send_email(
+        f"{MODEL_NAME} refresh: {outcome}",
+        f"Semantic model: {MODEL_NAME}\n"
+        f"Result: {outcome}\n"
+        f"{details}\n\n"
+        "Started automatically after the data load on DATAMASTERSRACK finished.\n",
+    )
 
 
 def report(entry):
