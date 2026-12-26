@@ -22,6 +22,7 @@ Run this file on its own to start a refresh by hand:
 import logging
 import shutil
 import smtplib
+import ssl
 import subprocess
 import time
 from datetime import datetime
@@ -43,7 +44,9 @@ LOG_FILE = Path(__file__).with_name("powerbi_refresh.log")
 
 MAIL_ENV_FILE = Path(r"D:\DataMastersPBI\automation\maintenance_email\.env")
 SMTP_HOST = "smtp.gmail.com"
-SMTP_PORT = 465
+SMTP_PORTS = (465, 587)            # tried in turn
+SMTP_TIMEOUT_SECONDS = 20
+SMTP_RETRY_WAITS = (15, 30, 60)    # seconds before attempts 2, 3 and 4
 # False = email only when the refresh fails, is not started or does not finish.
 MAIL_ON_SUCCESS = False
 
@@ -109,6 +112,54 @@ def load_mail_settings():
     return values
 
 
+def is_permanent(exc):
+    """True when the server refused with a 5xx answer (e.g. wrong password); a retry cannot help."""
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        return all(code >= 500 for code, _ in exc.recipients.values())
+    return isinstance(exc, smtplib.SMTPResponseException) and exc.smtp_code >= 500
+
+
+def deliver(msg, sender, password):
+    """
+    Sends msg, trying again after a dropped connection and switching between the
+    two Gmail ports. Logs the step that failed for every attempt. True when sent.
+    If the connection drops while sending, Gmail may already have the message, so
+    a retry can deliver it twice; for an alert that is better than losing it.
+    """
+    attempts = len(SMTP_RETRY_WAITS) + 1
+    for attempt in range(1, attempts + 1):
+        port = SMTP_PORTS[(attempt - 1) % len(SMTP_PORTS)]
+        step, smtp = "connecting", None
+        try:
+            context = ssl.create_default_context()
+            if port == 465:
+                smtp = smtplib.SMTP_SSL(SMTP_HOST, port, timeout=SMTP_TIMEOUT_SECONDS, context=context)
+            else:
+                smtp = smtplib.SMTP(SMTP_HOST, port, timeout=SMTP_TIMEOUT_SECONDS)
+                smtp.starttls(context=context)
+            smtp.ehlo()
+            step = "signing in"
+            smtp.login(sender, password)
+            step = "sending"
+            smtp.send_message(msg)
+            return True
+        except Exception as exc:
+            log.warning("Email attempt %d of %d failed while %s (port %d): %s: %s",
+                        attempt, attempts, step, port, type(exc).__name__, exc)
+            if is_permanent(exc):
+                break
+        finally:
+            if smtp is not None:
+                try:
+                    smtp.quit()
+                except Exception:   # the message is already sent or the attempt already logged
+                    smtp.close()
+        if attempt < attempts:
+            time.sleep(SMTP_RETRY_WAITS[attempt - 1])
+    log.error("Email '%s' was not sent.", msg["Subject"])
+    return False
+
+
 def build_email(subject, body):
     """Returns (message, sender, password) for the Gmail account in MAIL_ENV_FILE, or Nones."""
     settings = load_mail_settings()
@@ -133,9 +184,8 @@ def send_email(subject, body):
         msg, sender, password = build_email(subject, body)
         if msg is None:
             return False
-        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=60) as smtp:
-            smtp.login(sender, password)
-            smtp.send_message(msg)
+        if not deliver(msg, sender, password):
+            return False
         log.info("Email '%s' sent to %s.", subject, msg["To"])
         return True
     except Exception as exc:
