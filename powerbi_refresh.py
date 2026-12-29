@@ -119,6 +119,17 @@ def is_permanent(exc):
     return isinstance(exc, smtplib.SMTPResponseException) and exc.smtp_code >= 500
 
 
+def sign_in(smtp, sender, password):
+    """
+    Signs in with one AUTH PLAIN exchange, so a refusal (e.g. 535 wrong or revoked
+    app password) is raised with Gmail's own answer. smtplib's login() would try a
+    second method on the connection Gmail has already closed and report only
+    "Connection unexpectedly closed".
+    """
+    smtp.user, smtp.password = sender, password
+    smtp.auth("PLAIN", smtp.auth_plain)
+
+
 def deliver(msg, sender, password):
     """
     Sends msg, trying again after a dropped connection and switching between the
@@ -139,7 +150,7 @@ def deliver(msg, sender, password):
                 smtp.starttls(context=context)
             smtp.ehlo()
             step = "signing in"
-            smtp.login(sender, password)
+            sign_in(smtp, sender, password)
             step = "sending"
             smtp.send_message(msg)
             return True
